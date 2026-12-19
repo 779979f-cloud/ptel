@@ -97,9 +97,9 @@ jobs:
           {
             sudo apt-get update
             sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip \
-              autoconf automake libtool pkg-config zlib1g-dev \
-              libncurses5-dev libncursesw5-dev libtinfo5 cmake \
-              libffi-dev libssl-dev ccache
+              build-essential autoconf automake libtool libltdl-dev m4 patch \
+              pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
+              cmake libffi-dev libssl-dev ccache
           } 2>&1 | tee -a apt.log
           echo "apt_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
@@ -116,7 +116,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.buildozer
-          key: buildozer-v3-${{ runner.os }}-${{ hashFiles('buildozer.spec') || github.sha }}
+          key: buildozer-v4-${{ runner.os }}-${{ hashFiles('buildozer.spec') || github.sha }}
 
       - name: تهيئة Android SDK و Build-Tools المستقرة
         continue-on-error: true
@@ -147,6 +147,17 @@ jobs:
           } 2>&1 | tee -a sdk.log
           echo "sdk_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
+      - name: إزالة مكتبة uuid من نظام GitHub (سبب فشل بناء بايثون لأندرويد)
+        continue-on-error: true
+        run: |
+          # بايثون يكتشف libuuid الخاصة بجهاز GitHub ثم يفشل الربط لأن أندرويد لا يملكها (ld: unable to find library -luuid)
+          sudo apt-get remove -y uuid-dev libuuid1-dev 2>/dev/null || true
+          sudo rm -f /usr/lib/x86_64-linux-gnu/pkgconfig/uuid.pc \
+                     /usr/lib/x86_64-linux-gnu/libuuid.so \
+                     /usr/lib/x86_64-linux-gnu/libuuid.a
+          sudo rm -rf /usr/include/uuid
+          if pkg-config --exists uuid; then echo "⚠️ uuid ما زالت ظاهرة لـ pkg-config"; else echo "✅ تمت إزالة uuid من النظام"; fi
+
       - name: بناء ملف APK
         id: build_apk
         continue-on-error: true
@@ -168,7 +179,7 @@ jobs:
           {
             echo "=================================================="
             echo "التقرير الموحد لجميع أخطاء البناء - $(date -u)"
-            echo "source_mode=${source_mode:-unknown} \vert{} extract_exit=${extract_exit:-unknown} | apt_exit=${apt_exit:-unknown} \vert{} pip_exit=${pip_exit:-unknown} | sdk_exit=${sdk_exit:-unknown} \vert{} buildozer_exit=${buildozer_exit:-unknown}"
+            echo "source_mode=${source_mode:-unknown} | extract_exit=${extract_exit:-unknown} | apt_exit=${apt_exit:-unknown} | pip_exit=${pip_exit:-unknown} | sdk_exit=${sdk_exit:-unknown} | buildozer_exit=${buildozer_exit:-unknown}"
             echo "=================================================="
             echo ""
             if ls bin/*.apk >/dev/null 2>&1; then
@@ -190,8 +201,13 @@ jobs:
             echo "--- [3] أخطاء SDK Manager ---"
             grep -nEi "warning: failed|error:|exception|failed to find|aidl not found|linkageerror|unsupportedclassversionerror|does not exist" sdk.log | sort -u || true
             echo ""
-            echo "--- [4] أخطاء Buildozer / P4A / Gradle / NDK (بدون الأسطر الطويلة) ---"
-            grep -nEi "error:|error |exception|traceback|failed|no such file|cannot find|fatal|command failed|build failed|aidl not found|warning: failed|does not exist" build.log | cut -c1-300 | sort -u | head -n 300 || true
+            echo "--- [4a] أهم أسباب الفشل (ملخص مركّز) ---"
+            grep -nE "unable to find library|undefined reference|linker command failed|Failed to build these modules|Command failed|BUILD FAILED|Could not find|No matching distribution" build.log | cut -c1-300 | head -n 40 || true
+            echo "..."
+            grep -n -A8 "Failed to build these modules" build.log | cut -c1-200 | head -n 40 || true
+            echo ""
+            echo "--- [4] أخطاء Buildozer / P4A / Gradle / NDK (بدون أسطر ccache الطويلة) ---"
+            grep -nEi "error:|error |exception|traceback|failed|no such file|cannot find|fatal|command failed|build failed|aidl not found|warning: failed|does not exist" build.log | grep -vE "ccache|-Werror|checking " | cut -c1-300 | sort -t: -k1,1n -u | head -n 300 || true
             echo ""
             echo "--- [5] آخر 80 سطراً من build.log ---"
             tail -n 80 build.log | cut -c1-300 || true
