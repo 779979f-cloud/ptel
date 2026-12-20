@@ -99,7 +99,7 @@ jobs:
             sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip \
               build-essential autoconf automake libtool libltdl-dev m4 patch \
               pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
-              cmake libffi-dev libssl-dev ccache
+              cmake libffi-dev libssl-dev ccache fonts-dejavu-core
           } 2>&1 | tee -a apt.log
           echo "apt_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
@@ -147,6 +147,73 @@ jobs:
           } 2>&1 | tee -a sdk.log
           echo "sdk_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
+      - name: فحص وتجهيز ملفات التطبيق (الأيقونة والخلفيات والخطوط)
+        continue-on-error: true
+        run: |
+          {
+            echo "=== محتوى جذر المشروع ==="
+            ls -la
+            echo "=== محتوى مجلد assets ==="
+            ls -la assets 2>/dev/null || echo "(مجلد assets غير موجود)"
+
+            if [ ! -f main.py ]; then
+              echo "❌ main.py غير موجود في جذر المستودع"
+            fi
+            mkdir -p assets
+
+            for f in DejaVuSans.ttf DejaVuSans-Bold.ttf; do
+              if [ ! -f "$f" ]; then
+                if [ -f "/usr/share/fonts/truetype/dejavu/$f" ]; then
+                  cp "/usr/share/fonts/truetype/dejavu/$f" .
+                  echo "⚠️ الخط $f مفقود من المستودع، تم أخذه من خطوط النظام"
+                else
+                  echo "⚠️ الخط $f مفقود (ستظهر المربعات بدل العربية)"
+                fi
+              fi
+            done
+
+            python -m pip install -q pillow || true
+            python - <<'PY'
+          import os
+          from PIL import Image, ImageDraw
+
+          def gradient(w, h, top, bottom):
+              img = Image.new("RGB", (w, h))
+              d = ImageDraw.Draw(img)
+              for y in range(h):
+                  t = y / max(h - 1, 1)
+                  d.line([(0, y), (w, y)], fill=tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3)))
+              return img
+
+          def missing(path):
+              return not (os.path.isfile(path) and os.path.getsize(path) > 0)
+
+          made = []
+          if missing("assets/icon.png"):
+              gradient(512, 512, (20, 100, 235), (4, 44, 176)).save("assets/icon.png")
+              made.append("assets/icon.png")
+          if missing("assets/logo.png"):
+              img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+              ImageDraw.Draw(img).rounded_rectangle((60, 60, 452, 452), 90, fill=(255, 255, 255, 235))
+              img.save("assets/logo.png")
+              made.append("assets/logo.png")
+          if missing("assets/bg_splash.jpg"):
+              gradient(1080, 2340, (6, 48, 190), (24, 118, 244)).save("assets/bg_splash.jpg", quality=90)
+              made.append("assets/bg_splash.jpg")
+          if missing("assets/bg_main.jpg"):
+              gradient(1080, 2340, (14, 86, 228), (214, 230, 254)).save("assets/bg_main.jpg", quality=90)
+              made.append("assets/bg_main.jpg")
+
+          if made:
+              print("⚠️ ملفات مفقودة من assets تم إنشاء بدائل بسيطة لها (ارفع الملفات الأصلية للمستودع):")
+              for m in made:
+                  print("   -", m)
+          else:
+              print("✅ كل ملفات assets موجودة")
+          PY
+          } 2>&1 | tee -a prep.log
+          echo "prep_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
       - name: إزالة مكتبة uuid من نظام GitHub (سبب فشل بناء بايثون لأندرويد)
         continue-on-error: true
         run: |
@@ -174,12 +241,12 @@ jobs:
       - name: تجميع كل الأخطاء في ملف واحد
         if: always()
         run: |
-          touch extract.log apt.log pip_tools.log sdk.log build.log
+          touch extract.log apt.log pip_tools.log sdk.log build.log prep.log
 
           {
             echo "=================================================="
             echo "التقرير الموحد لجميع أخطاء البناء - $(date -u)"
-            echo "source_mode=${source_mode:-unknown} | extract_exit=${extract_exit:-unknown} | apt_exit=${apt_exit:-unknown} | pip_exit=${pip_exit:-unknown} | sdk_exit=${sdk_exit:-unknown} | buildozer_exit=${buildozer_exit:-unknown}"
+            echo "source_mode=${source_mode:-unknown} | extract_exit=${extract_exit:-unknown} | apt_exit=${apt_exit:-unknown} | pip_exit=${pip_exit:-unknown} | sdk_exit=${sdk_exit:-unknown} | prep_exit=${prep_exit:-unknown} | buildozer_exit=${buildozer_exit:-unknown}"
             echo "=================================================="
             echo ""
             if ls bin/*.apk >/dev/null 2>&1; then
@@ -201,10 +268,22 @@ jobs:
             echo "--- [3] أخطاء SDK Manager ---"
             grep -nEi "warning: failed|error:|exception|failed to find|aidl not found|linkageerror|unsupportedclassversionerror|does not exist" sdk.log | sort -u || true
             echo ""
-            echo "--- [4a] أهم أسباب الفشل (ملخص مركّز) ---"
-            grep -nE "unable to find library|undefined reference|linker command failed|Failed to build these modules|Command failed|BUILD FAILED|Could not find|No matching distribution" build.log | cut -c1-300 | head -n 40 || true
-            echo "..."
-            grep -n -A8 "Failed to build these modules" build.log | cut -c1-200 | head -n 40 || true
+            echo "--- [3b] فحص ملفات التطبيق ---"
+            cat prep.log | cut -c1-300 || true
+            echo ""
+            echo "--- [4a] السبب الحقيقي للفشل (آخر 45 سطراً قبل أول Command failed) ---"
+            L=$(grep -n "Command failed" build.log | head -n 1 | cut -d: -f1)
+            if [ -n "$L" ]; then
+              START=$(( L > 45 ? L - 45 : 1 ))
+              sed -n "${START},${L}p" build.log | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-300
+            else
+              echo "(لا يوجد Command failed في السجل)"
+            fi
+            echo ""
+            echo "--- [4b] أخطاء Gradle (إن وُجدت) ---"
+            grep -n -A12 "What went wrong\|FAILURE: Build failed" build.log | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-300 | head -n 40 || true
+            echo ""
+            echo "ملاحظة: ظهور _lzma و grp ضمن Failed to build these modules و (first build failed (as expected)) أمر طبيعي ولا يوقف البناء."
             echo ""
             echo "--- [4] أخطاء Buildozer / P4A / Gradle / NDK (بدون أسطر ccache الطويلة) ---"
             grep -nEi "error:|error |exception|traceback|failed|no such file|cannot find|fatal|command failed|build failed|aidl not found|warning: failed|does not exist" build.log | grep -vE "ccache|-Werror|checking " | cut -c1-300 | sort -t: -k1,1n -u | head -n 300 || true
@@ -271,6 +350,7 @@ jobs:
             apt.log
             pip_tools.log
             sdk.log
+            prep.log
 
       - name: إكمال المهمة حتى النهاية
         if: always()
